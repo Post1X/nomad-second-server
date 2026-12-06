@@ -9,7 +9,9 @@ import moment from 'moment';
  *   "Tuesday 23. February at 09:00 - Thursday 25. March 2027 at 15:00"  (год — только у конца диапазона)
  *   "Пятница 27. марта, 20:30 - 23:00"
  *   "Reede, 1. august 2025 - Kolmapäev, 9. detsember 2037 EEST"
- *   "Wed, 28 Jan" + "19:00"  (серии)
+ *   "Wed, 28 Jan" + "19:00"  (серии, старая вёрстка)
+ *   "2026-12-11" + "7:00 PM"  (серии, series-picker)
+ *   "Fr. 11. Dez 20:00"  (немецкая версия сайта)
  * У диапазона берётся первая дата. Если года нет, он берётся из конца диапазона, иначе — по дню недели.
  */
 
@@ -21,6 +23,9 @@ const MONTHS = {
   июня: 5, июнь: 5, июля: 6, июль: 6, августа: 7, август: 7, сентября: 8, сентябрь: 8,
   октября: 9, октябрь: 9, ноября: 10, ноябрь: 10, декабря: 11, декабрь: 11,
   jaanuar: 0, veebruar: 1, märts: 2, aprill: 3, mai: 4, juuni: 5, juuli: 6, oktoober: 9, detsember: 11,
+  // de (Fienta иногда отдаёт немецкую версию по стране сервера)
+  januar: 0, jän: 0, februar: 1, märz: 2, mär: 2, juni: 5, juli: 6, oktober: 9, okt: 9,
+  dezember: 11, dez: 11,
 };
 
 const WEEKDAYS = {
@@ -28,6 +33,7 @@ const WEEKDAYS = {
   friday: 5, fri: 5, saturday: 6, sat: 6,
   воскресенье: 0, понедельник: 1, вторник: 2, среда: 3, четверг: 4, пятница: 5, суббота: 6,
   pühapäev: 0, esmaspäev: 1, teisipäev: 2, kolmapäev: 3, neljapäev: 4, reede: 5, laupäev: 6,
+  sonntag: 0, montag: 1, dienstag: 2, mittwoch: 3, donnerstag: 4, freitag: 5, samstag: 6, sonnabend: 6,
 };
 
 const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -46,14 +52,19 @@ const findDayMonth = (text) => {
 /** Одна дата (без диапазона) → { day, month, year, weekday, hour, minute } или null. */
 const parseDatePart = (str) => {
   const text = String(str || '').normalize('NFC').toLowerCase();
-  const dayMonth = findDayMonth(text);
-  if (!dayMonth || dayMonth.day < 1 || dayMonth.day > 31) return null;
+  // "2026-12-11" — так даты серии отдаёт series-picker
+  const iso = text.match(/(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)/);
+  const dayMonth = iso ? { day: Number(iso[3]), month: Number(iso[2]) - 1 } : findDayMonth(text);
+  if (!dayMonth || dayMonth.day < 1 || dayMonth.day > 31 || dayMonth.month > 11) return null;
 
   const weekdayWord = (text.match(/\p{L}+/gu) || []).find((w) => has(WEEKDAYS, w));
   const yearMatch = text.match(/(?<!\d)(20\d{2})(?![\d:])/);
-  const timeMatch = text.match(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)/);
-  const hour = timeMatch ? Number(timeMatch[1]) : null;
+  // "20:00", "7:00 PM"
+  const timeMatch = text.match(/(?<!\d)(\d{1,2}):(\d{2})(?!\d)(?:\s*([ap])\.?m\b)?/);
+  let hour = timeMatch ? Number(timeMatch[1]) : null;
   const minute = timeMatch ? Number(timeMatch[2]) : null;
+  if (timeMatch?.[3] === 'p' && hour < 12) hour += 12;
+  if (timeMatch?.[3] === 'a' && hour === 12) hour = 0;
   const timeOk = hour != null && hour < 24 && minute < 60;
 
   return {

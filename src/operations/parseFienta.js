@@ -11,6 +11,7 @@ import logParseRun from '../helpers/logParseRun';
 import createCitySuggestionCollector from '../helpers/createCitySuggestionCollector';
 import findCityInDb from '../helpers/cityMatching';
 import { parseDateTime } from '../helpers/fientaDates';
+import { extractSeriesItems } from '../helpers/fientaSeries';
 
 const logger = createLoggerWithSource('PARSE_FIENTA');
 
@@ -306,6 +307,7 @@ async function parseFienta({ meta = {}, runId }) {
     cityId,
     cityName,
     maxCities,
+    onlySeries = false,
   } = meta || {};
 
   const citiesAll = await loadCities();
@@ -512,10 +514,16 @@ async function parseFienta({ meta = {}, runId }) {
       grouped_links: [], // Типы 2 и 3 - сгруппированные
     };
 
-    // Добавляем ссылки типа 1
-    for (let i = 0; i < type1Cards.length; i++) {
-      result.links.push(type1Cards[i].href);
+    // Добавляем ссылки типа 1 (meta.onlySeries — только серии: повторная обработка страницы,
+    // когда одиночные мероприятия с неё уже сохранены)
+    if (onlySeries) {
+      infoLines.push(`Только серии (onlySeries): ${type1Cards.length} одиночных мероприятий пропущено`);
+    } else {
+      for (let i = 0; i < type1Cards.length; i++) {
+        result.links.push(type1Cards[i].href);
+      }
     }
+    let seriesTruncated = 0;
 
     // Обрабатываем типы 2 и 3 батчами
     const PROCESSING_BATCH_SIZE = 20;
@@ -560,49 +568,20 @@ async function parseFienta({ meta = {}, runId }) {
             logger.info(`  → Ошибка при поиске кнопки: ${btnError.message}`);
           }
 
-          // 3. Собираем все ссылки на отдельные события/серии
+          // 3. Собираем ссылки и даты всех мероприятий серии
           logger.info(`  → Собираем ссылки на все серии события...`);
-          const seriesData = await browserPage.evaluate(() => {
-          const items = [];
-          // Ищем все ссылки с классом series-item внутри #event-header
-          const eventHeader = document.querySelector('#event-header');
-          if (eventHeader) {
-            const seriesItems = eventHeader.querySelectorAll('a.series-item');
-            for (let j = 0; j < seriesItems.length; j++) {
-              const item = seriesItems[j];
-              const href = item.getAttribute('href');
-              if (href && href.includes('fienta.com')) {
-                // Убираем якорь (#title) из ссылки
-                const cleanHref = href.split('#')[0].trim();
-
-                // Собираем дату и время из текста внутри элемента
-                const textElements = item.querySelectorAll('p.text-body');
-                let date = '';
-                let time = '';
-
-                if (textElements.length > 0) {
-                  date = textElements[0].textContent.trim();
-                }
-                if (textElements.length > 1) {
-                  time = textElements[1].textContent.trim();
-                }
-
-                items.push({
-                  href: cleanHref,
-                  date: date,
-                  time: time,
-                });
-              }
-            }
+          const series = await extractSeriesItems(browserPage);
+          const seriesData = series.items;
+          if (series.total > seriesData.length) {
+            seriesTruncated += 1;
+            logger.warn(`  → Сайт отдал ${seriesData.length} дат из ${series.total}`);
           }
-          return items;
-        });
 
           // Фильтруем ссылки: пропускаем те, что содержат /s/
           const filteredSeriesData = seriesData.filter(item => !item.href.includes('/s/'));
           const skippedCount = seriesData.length - filteredSeriesData.length;
 
-          logger.info(`  → Найдено ${seriesData.length} серий, после фильтрации: ${filteredSeriesData.length} (пропущено ${skippedCount} с /s/)`);
+          logger.info(`  → Найдено ${seriesData.length} серий (${series.source}), после фильтрации: ${filteredSeriesData.length} (пропущено ${skippedCount} с /s/)`);
 
           if (card.type === 3) {
             // Тип 3: все ссылки добавляем в grouped_links с is_same_address: false
@@ -644,6 +623,9 @@ async function parseFienta({ meta = {}, runId }) {
         }
       }
     } // Конец батча обработки типов 2 и 3
+    if (seriesTruncated) {
+      infoLines.push(`Серии: у ${seriesTruncated} сайт отдал не все даты (см. лог «дат из»)`);
+    }
 
     // ============================================
     // СОЗДАНИЕ МЕРОПРИЯТИЙ
