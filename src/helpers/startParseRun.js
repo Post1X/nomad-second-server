@@ -87,4 +87,26 @@ export async function startParseRun(typeOrSource, meta = {}) {
   return run._id;
 }
 
+/**
+ * При старте сервиса закрываем запуски, оставшиеся в pending / processing: процесс один,
+ * значит они умерли вместе с прошлым процессом (падение, перезапуск, деплой). Иначе такой
+ * запуск навсегда блокирует источник: startParseRun отвечает «Parse already running».
+ */
+export async function closeInterruptedRuns() {
+  const result = await ParseRunsSchema.updateMany(
+    { status: { $in: [OPERATION_STATUSES.pending, OPERATION_STATUSES.processing] } },
+    {
+      $set: {
+        status: OPERATION_STATUSES.error,
+        errorText: 'Прервано: сервис упал или был перезапущен во время парсинга',
+        finishedAt: new Date(),
+      },
+    },
+  );
+  if (result.modifiedCount) {
+    logger.info(`Closed ${result.modifiedCount} interrupted parse run(s) left from the previous process`);
+  }
+  return result.modifiedCount;
+}
+
 export default startParseRun;

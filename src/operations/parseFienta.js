@@ -10,10 +10,16 @@ import saveProcessedEvents from '../helpers/saveProcessedEvents';
 import logParseRun from '../helpers/logParseRun';
 import createCitySuggestionCollector from '../helpers/createCitySuggestionCollector';
 import findCityInDb from '../helpers/cityMatching';
+import { parseDateTime } from '../helpers/fientaDates';
 
 const logger = createLoggerWithSource('PARSE_FIENTA');
 
 puppeteer.use(StealthPlugin());
+
+/** Ответ Chrome на служебную команду дольше этого — ошибка (по умолчанию 180 с). */
+const BROWSER_PROTOCOL_TIMEOUT_MS = 60000;
+/** Столько страниц подряд не открылось — браузер, скорее всего, завис: перезапускаем. */
+const BROWSER_RESTART_AFTER_FAILS = 3;
 
 const citiesCache = { list: null };
 
@@ -152,118 +158,6 @@ const findCity = (cities, targetName = '') => {
     if (match) return match;
   }
   return null;
-};
-
-/** Парсит дату и время из строки типа "Wednesday 28. January at 10:30 - 17:00" или "Wed, 28 Jan" */
-const parseDateTime = (dateTimeStr, timeStr = null) => {
-  if (!dateTimeStr || typeof dateTimeStr !== 'string') return null;
-
-  try {
-    // Парсим с английской локалью, так как Fienta использует английские названия месяцев
-    const originalLocale = moment.locale();
-    moment.locale('en');
-
-    // Если есть отдельная строка времени, объединяем
-    let fullDateTimeStr = dateTimeStr;
-    if (timeStr && typeof timeStr === 'string' && timeStr.trim()) {
-      fullDateTimeStr = `${dateTimeStr.trim()} ${timeStr.trim()}`;
-    }
-
-    // Обработка диапазонов дат типа "Wednesday 28. January at 09:00 - Friday 30. January at 18:00"
-    const rangeMatch = fullDateTimeStr.match(/^(.+?)\s+-\s+(.+)$/);
-    if (rangeMatch) {
-      // Берем первую дату из диапазона и парсим её напрямую
-      const firstPart = rangeMatch[1].trim();
-      // Парсим первую часть без рекурсии
-      for (const fmt of ['dddd D. MMMM [at] HH:mm', 'dddd D MMMM [at] HH:mm', 'D. MMMM [at] HH:mm', 'D MMMM [at] HH:mm']) {
-        const parsed = moment(firstPart, fmt, true);
-        if (parsed.isValid()) {
-          const result = parsed.toDate();
-          moment.locale(originalLocale);
-          return result;
-        }
-      }
-      // Если не получилось, пробуем без времени
-      const dateOnly = moment(firstPart, ['dddd D. MMMM', 'dddd D MMMM', 'D. MMMM', 'D MMMM'], true);
-      if (dateOnly.isValid()) {
-        const result = dateOnly.toDate();
-        moment.locale(originalLocale);
-        return result;
-      }
-    }
-
-    // Формат "Wed, 28 Jan" + "19:00"
-    const shortDateMatch = fullDateTimeStr.match(/^([A-Za-z]{3}),?\s+(\d{1,2})\s+([A-Za-z]{3})(?:\s+(\d{1,2}):(\d{2}))?$/);
-    if (shortDateMatch) {
-      const [, dayName, day, month, hour, minute] = shortDateMatch;
-      const currentYear = new Date().getFullYear();
-      let dateStr = `${day} ${month} ${currentYear}`;
-      if (hour && minute) {
-        dateStr += ` ${hour}:${minute}`;
-      }
-      let parsed = moment(dateStr, ['D MMM YYYY HH:mm', 'D MMM YYYY'], true);
-
-      // Если дата в прошлом (например, январь, а сейчас уже февраль), пробуем следующий год
-      if (parsed.isValid() && parsed.isBefore(moment(), 'day')) {
-        const nextYear = currentYear + 1;
-        dateStr = `${day} ${month} ${nextYear}`;
-        if (hour && minute) {
-          dateStr += ` ${hour}:${minute}`;
-        }
-        parsed = moment(dateStr, ['D MMM YYYY HH:mm', 'D MMM YYYY'], true);
-      }
-
-      if (parsed.isValid()) {
-        const result = parsed.toDate();
-        moment.locale(originalLocale);
-        return result;
-      }
-    }
-
-    // Пробуем разные форматы
-    const formats = [
-      'dddd D. MMMM [at] HH:mm',
-      'dddd D. MMMM [at] HH:mm - HH:mm',
-      'dddd, D. MMMM [at] HH:mm',
-      'dddd, D. MMMM [at] HH:mm - HH:mm',
-      'D. MMMM [at] HH:mm',
-      'D. MMMM [at] HH:mm - HH:mm',
-      'dddd D MMMM [at] HH:mm',
-      'dddd D MMMM [at] HH:mm - HH:mm',
-      'MMMM D [at] HH:mm',
-      'MMMM D [at] HH:mm - HH:mm',
-      'D MMMM [at] HH:mm',
-      'D MMMM [at] HH:mm - HH:mm',
-      'ddd, D MMM HH:mm',
-      'ddd, D MMM',
-      'D MMM YYYY HH:mm',
-      'D MMM YYYY',
-    ];
-
-    let parsedDate = null;
-    for (const fmt of formats) {
-      const parsed = moment(fullDateTimeStr, fmt, true);
-      if (parsed.isValid()) {
-        parsedDate = parsed.toDate();
-        break;
-      }
-    }
-
-    // Если не получилось, пробуем просто дату
-    if (!parsedDate) {
-      const dateOnly = moment(fullDateTimeStr, ['D. MMMM', 'D MMMM', 'MMMM D', 'D MMMM YYYY', 'MMMM D, YYYY', 'D MMM', 'D MMM YYYY'], true);
-      if (dateOnly.isValid()) {
-        parsedDate = dateOnly.toDate();
-      }
-    }
-
-    // Восстанавливаем исходную локаль
-    moment.locale(originalLocale);
-
-    return parsedDate;
-  } catch (e) {
-    return null;
-  }
 };
 
 /** Парсит массив дат из dates_times для типа 2 */
@@ -553,17 +447,56 @@ async function parseFienta({ meta = {}, runId }) {
 
     infoLines.push(`Классификация всех ${totalCards} карточек: тип 1 = ${type1Cards.length}, тип 2 = ${type2Cards.length}, тип 3 = ${type3Cards.length}, пропущено = ${skippedCards.length}`);
 
-    // Запускаем браузер для парсинга детальных страниц
+    // Браузер для детальных страниц. Если Chrome завис (несколько страниц подряд не открылись) или
+    // соединение с ним оборвалось — перезапускаем его, чтобы не подвесить и не уронить весь прогон.
+    let browserPage = null;
+    let failedInRow = 0;
+    const openBrowser = async () => {
+      if (browser) {
+        try { await browser.close(); } catch (_) { /* уже закрыт */ }
+      }
+      browser = await puppeteer.launch({
+        headless: 'new',
+        protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-blink-features=AutomationControlled',
+          '--disable-features=IsolateOrigins,site-per-process',
+        ],
+      });
+      browserPage = await browser.newPage();
+      await browserPage.setViewport({ width: 1920, height: 1080 });
+      await browserPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+      await browserPage.setExtraHTTPHeaders({
+        'Accept-Language': 'en-US,en;q=0.9',
+      });
+    };
+    const restartBrowser = async (reason) => {
+      logger.warn(`  → ${reason} — перезапускаем браузер`);
+      await logProgress(parseRunId, `${reason}, restarting browser...`);
+      await openBrowser();
+    };
+    const openPage = async (url) => {
+      if (!(browser?.connected ?? browser?.isConnected?.())) {
+        await restartBrowser('Browser disconnected');
+      }
+      try {
+        await browserPage.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+        failedInRow = 0;
+      } catch (e) {
+        failedInRow += 1;
+        if (failedInRow >= BROWSER_RESTART_AFTER_FAILS) {
+          failedInRow = 0;
+          await restartBrowser(`${BROWSER_RESTART_AFTER_FAILS} pages failed in a row`);
+        }
+        throw e;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    };
+
     await logProgress(parseRunId, 'Launching browser for detail pages parsing...');
-    browser = await puppeteer.launch({
-      headless: 'new',
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-blink-features=AutomationControlled',
-        '--disable-features=IsolateOrigins,site-per-process',
-      ],
-    });
+    await openBrowser();
     await logProgress(parseRunId, 'Browser launched.');
 
     // ЛОГИКА ОБРАБОТКИ ТИПОВ 2 И 3:
@@ -584,13 +517,6 @@ async function parseFienta({ meta = {}, runId }) {
       result.links.push(type1Cards[i].href);
     }
 
-    const browserPage = await browser.newPage();
-    await browserPage.setViewport({ width: 1920, height: 1080 });
-    await browserPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-    await browserPage.setExtraHTTPHeaders({
-      'Accept-Language': 'en-US,en;q=0.9',
-    });
-
     // Обрабатываем типы 2 и 3 батчами
     const PROCESSING_BATCH_SIZE = 20;
     for (let batchStart = 0; batchStart < allCardsToProcess.length; batchStart += PROCESSING_BATCH_SIZE) {
@@ -610,8 +536,7 @@ async function parseFienta({ meta = {}, runId }) {
         try {
           // 1. Открываем страницу события
           logger.info(`  → Открываем страницу события...`);
-          await browserPage.goto(card.href, { waitUntil: 'networkidle2', timeout: 30000 });
-          await new Promise(resolve => setTimeout(resolve, 2000)); // Ждем загрузки
+          await openPage(card.href);
 
           // 2. Ищем и кликаем на кнопку "See more" (#btn-series-items-more)
           logger.info(`  → Ищем кнопку "See more" (#btn-series-items-more)...`);
@@ -745,8 +670,7 @@ async function parseFienta({ meta = {}, runId }) {
         logger.info(`[${globalIndex}/${result.links.length}] Обработка ссылки типа 1: ${link}`);
 
       try {
-        await browserPage.goto(link, { waitUntil: 'networkidle2', timeout: 30000 });
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await openPage(link);
 
         const pageData = await parseEventPage(browserPage, link);
         if (!pageData || !pageData.name) {
@@ -826,8 +750,7 @@ async function parseFienta({ meta = {}, runId }) {
         }
 
         const firstLink = group.links[0];
-        await browserPage.goto(firstLink, { waitUntil: 'networkidle2', timeout: 30000 });
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await openPage(firstLink);
 
         const pageData = await parseEventPage(browserPage, firstLink);
         if (!pageData || !pageData.name) {
@@ -922,8 +845,7 @@ async function parseFienta({ meta = {}, runId }) {
         logger.info(`  [${j + 1}/${group.links.length}] Обработка ссылки: ${link}`);
 
         try {
-          await browserPage.goto(link, { waitUntil: 'networkidle2', timeout: 30000 });
-          await new Promise(resolve => setTimeout(resolve, 2000));
+          await openPage(link);
 
           const pageData = await parseEventPage(browserPage, link);
           if (!pageData || !pageData.name) {
