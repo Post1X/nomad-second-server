@@ -21,6 +21,11 @@ puppeteer.use(StealthPlugin());
 const BROWSER_PROTOCOL_TIMEOUT_MS = 60000;
 /** Столько страниц подряд не открылось — браузер, скорее всего, завис: перезапускаем. */
 const BROWSER_RESTART_AFTER_FAILS = 3;
+/**
+ * Отдельная страница может не открыться (таймаут, сбой на стороне Fienta) — это не ошибка прогона.
+ * Прогон помечается ошибкой, только если таких страниц больше этой доли от всех открытых.
+ */
+const PAGE_ERRORS_MAX_SHARE = 0.05;
 
 const citiesCache = { list: null };
 
@@ -298,6 +303,9 @@ async function parseFienta({ meta = {}, runId }) {
   logger.info('========================================\n');
 
   const errorTexts = [];
+  // Ошибки отдельных страниц: попадают в errorText, но статус прогона меняют только сверх PAGE_ERRORS_MAX_SHARE
+  const pageErrors = [];
+  let pageAttempts = 0;
   const infoLines = [];
   const citySuggestions = createCitySuggestionCollector(EVENT_SOURCE.fienta);
 
@@ -480,6 +488,7 @@ async function parseFienta({ meta = {}, runId }) {
       await openBrowser();
     };
     const openPage = async (url) => {
+      pageAttempts += 1;
       if (!(browser?.connected ?? browser?.isConnected?.())) {
         await restartBrowser('Browser disconnected');
       }
@@ -619,7 +628,7 @@ async function parseFienta({ meta = {}, runId }) {
         } catch (error) {
           if (error?.cancelled) throw error;
           logger.error(`  ✗ Ошибка при обработке события ${card.href}: ${error.message}`);
-          errorTexts.push(`Ошибка обработки ${card.href}: ${error.message}`);
+          pageErrors.push(`Ошибка обработки ${card.href}: ${error.message}`);
         }
       }
     } // Конец батча обработки типов 2 и 3
@@ -704,7 +713,7 @@ async function parseFienta({ meta = {}, runId }) {
       } catch (error) {
         if (error?.cancelled) throw error;
         logger.error(`  ✗ Ошибка при обработке ссылки ${link}: ${error.message}`);
-        errorTexts.push(`Ошибка обработки типа 1 ${link}: ${error.message}`);
+        pageErrors.push(`Ошибка обработки типа 1 ${link}: ${error.message}`);
       }
     }
     } // Конец батча обработки типа 1
@@ -796,7 +805,7 @@ async function parseFienta({ meta = {}, runId }) {
       } catch (error) {
         if (error?.cancelled) throw error;
         logger.error(`  ✗ Ошибка при обработке типа 2 ${group.original_url}: ${error.message}`);
-        errorTexts.push(`Ошибка обработки типа 2 ${group.original_url}: ${error.message}`);
+        pageErrors.push(`Ошибка обработки типа 2 ${group.original_url}: ${error.message}`);
       }
     }
     } // Конец батча обработки типа 2
@@ -879,13 +888,23 @@ async function parseFienta({ meta = {}, runId }) {
         } catch (error) {
           if (error?.cancelled) throw error;
           logger.error(`    ✗ Ошибка при обработке ссылки ${link}: ${error.message}`);
-          errorTexts.push(`Ошибка обработки типа 3 ${link}: ${error.message}`);
+          pageErrors.push(`Ошибка обработки типа 3 ${link}: ${error.message}`);
         }
       }
     }
     } // Конец батча обработки типа 3
 
     await browserPage.close();
+
+    if (pageErrors.length) {
+      const share = pageErrors.length / Math.max(pageAttempts, 1);
+      const summary = `Страницы с ошибкой: ${pageErrors.length} из ${pageAttempts} (${(share * 100).toFixed(1)}%)`;
+      if (share > PAGE_ERRORS_MAX_SHARE) {
+        errorTexts.push(`${summary} — больше ${PAGE_ERRORS_MAX_SHARE * 100}%: похоже, Fienta недоступна или сменила вёрстку`);
+      } else {
+        infoLines.push(`${summary} — единичные сбои, прогон не считается ошибкой`);
+      }
+    }
 
     logger.info(`\n=== ИТОГОВЫЕ РЕЗУЛЬТАТЫ ===`);
     logger.info(`Всего создано мероприятий: ${allEvents.length}`);
@@ -915,7 +934,7 @@ async function parseFienta({ meta = {}, runId }) {
           events: allEvents,
           source: EVENT_SOURCE.fienta,
           infoTexts: infoLines,
-          errorTexts,
+          errorTexts: [...errorTexts, ...pageErrors],
           extraStatistics: {
             page_id: page?._id?.toString() || null,
             total_cards: totalCards || 0,
@@ -938,6 +957,7 @@ async function parseFienta({ meta = {}, runId }) {
         status: 'success',
         finishedAt: new Date(),
         infoText: infoLines.join('\n'),
+        errorText: pageErrors.join('\n'),
         statistics: JSON.stringify({
           page_id: page?._id?.toString() || null,
           total_events: 0,
@@ -982,7 +1002,7 @@ async function parseFienta({ meta = {}, runId }) {
     await ParseRunsSchema.findByIdAndUpdate(parseRunId, {
       status: 'error',
       finishedAt: new Date(),
-      errorText: errorTexts.join('\n') || '',
+      errorText: [...errorTexts, ...pageErrors].join('\n'),
       infoText: infoLines.join('\n'),
       statistics: JSON.stringify({
         page_id: page?._id?.toString() || null,
